@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
 import gsap from 'gsap'
 import ReactMarkdown from 'react-markdown'
+import PdfViewer from './PdfViewer'
 import { scrambleText } from './textFx'
 
 const DEMO_BENCHMARK = {
@@ -46,6 +47,15 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
   const chatMessagesEndRef = useRef(null)
   const [activeInspectorSentence, setActiveInspectorSentence] = useState(null)
   const [showDetectionView, setShowDetectionView] = useState(true)
+  const [enableMitigation, setEnableMitigation] = useState(true)
+  const [showOriginalDiff, setShowOriginalDiff] = useState({})
+  const [annotatedPdfUrl, setAnnotatedPdfUrl] = useState(null)
+  const [pdfPage, setPdfPage] = useState(1)
+  const [pdfPageCount, setPdfPageCount] = useState(1)
+  const [highlightRectsByPage, setHighlightRectsByPage] = useState({})
+  const [pdfAvailable, setPdfAvailable] = useState(false)
+  const [isAnnotatingPdf, setIsAnnotatingPdf] = useState(false)
+  const pdfBlobUrlRef = useRef(null)
 
   useEffect(() => {
     const items = [heroBadgeRef.current, heroTitleRef.current, heroCopyRef.current].filter(Boolean)
@@ -227,6 +237,105 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
     }
   }, [currentMessages, isChatLoading, isChatOpen])
 
+  const isPdfDoc = Boolean(selectedDoc?.source?.toLowerCase().endsWith('.pdf'))
+
+  const annotatePdfForChunks = async (sourceName, chunks, answerText = '') => {
+    if (!sourceName || !sourceName.toLowerCase().endsWith('.pdf') || !chunks?.length) return
+    setIsAnnotatingPdf(true)
+    try {
+      const highlights = chunks.map((c) => ({
+        text: c.text || '',
+        page_number: c.page_number ?? null,
+        score: typeof c.score === 'number' ? c.score : null,
+      }))
+      const payload = JSON.stringify({ highlights, answer_text: answerText || '' })
+      const encoded = encodeURIComponent(sourceName)
+      const [rectsRes, pdfRes] = await Promise.all([
+        fetch(`/api/documents/${encoded}/pdf/highlights`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }),
+        fetch(`/api/documents/${encoded}/pdf/annotated`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }),
+      ])
+
+      if (!rectsRes.ok && !pdfRes.ok) {
+        setPdfAvailable(false)
+        setAnnotatedPdfUrl(null)
+        setHighlightRectsByPage({})
+        return
+      }
+
+      setPdfAvailable(true)
+      let targetPage = null
+      if (rectsRes.ok) {
+        const rectsData = await rectsRes.json()
+        const byPage = {}
+        for (const entry of rectsData.highlights || []) {
+          byPage[entry.page_number] = entry.rects || []
+        }
+        setHighlightRectsByPage(byPage)
+        if (rectsData.page_count) setPdfPageCount(rectsData.page_count)
+        if (rectsData.first_page) targetPage = rectsData.first_page
+      }
+
+      if (pdfRes.ok) {
+        const blob = await pdfRes.blob()
+        if (pdfBlobUrlRef.current) {
+          URL.revokeObjectURL(pdfBlobUrlRef.current)
+        }
+        const nextUrl = URL.createObjectURL(blob)
+        pdfBlobUrlRef.current = nextUrl
+        setAnnotatedPdfUrl(nextUrl)
+      }
+
+      const firstPage = targetPage || chunks.find((c) => typeof c.page_number === 'number' && c.page_number >= 1)?.page_number
+      if (firstPage) setPdfPage(firstPage)
+    } catch {
+      setPdfAvailable(false)
+    } finally {
+      setIsAnnotatingPdf(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!isChatOpen || !selectedDoc?.source) return undefined
+    setAnnotatedPdfUrl(null)
+    setHighlightRectsByPage({})
+    setPdfPage(1)
+    setPdfPageCount(1)
+    if (!selectedDoc.source.toLowerCase().endsWith('.pdf')) {
+      setPdfAvailable(false)
+      return undefined
+    }
+    let cancelled = false
+    fetch(`/api/documents/${encodeURIComponent(selectedDoc.source)}/pdf/info`, { method: 'GET' })
+      .then(async (res) => {
+        if (cancelled) return
+        if (!res.ok) {
+          setPdfAvailable(false)
+          return
+        }
+        const info = await res.json()
+        setPdfAvailable(true)
+        setPdfPageCount(info.page_count || 1)
+      })
+      .catch(() => {
+        if (!cancelled) setPdfAvailable(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isChatOpen, selectedDoc?.source])
+
+  useEffect(() => () => {
+    if (pdfBlobUrlRef.current) URL.revokeObjectURL(pdfBlobUrlRef.current)
+  }, [])
+
   const openChatForDoc = (doc) => {
     setSelectedDoc(doc)
     setUploadMode(null)
@@ -286,13 +395,17 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
         query: queryText,
         top_k: 3,
         model_name: 'auto',
-        source_filter: selectedDoc.source
+        source_filter: selectedDoc.source,
+        enable_mitigation: enableMitigation
       })
 
       const assistantMsg = {
         role: 'assistant',
         text: res.data.answer,
+        originalText: res.data.original_answer || res.data.answer,
         detection: res.data.detection || null,
+        mitigation: res.data.mitigation || null,
+        retrievedChunks: res.data.retrieved_chunks || [],
         timestamp: new Date().toLocaleTimeString()
       }
 
@@ -300,6 +413,15 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
         ...prev,
         [activeDocName]: [...(prev[activeDocName] || []), assistantMsg]
       }))
+
+      // If PDF source, automatically generate yellow-highlighted annotated PDF
+      if (selectedDoc.source?.toLowerCase().endsWith('.pdf') && assistantMsg.retrievedChunks?.length) {
+        annotatePdfForChunks(
+          selectedDoc.source,
+          assistantMsg.retrievedChunks,
+          assistantMsg.originalText || assistantMsg.text
+        )
+      }
     } catch (e) {
       const errorMsg = {
         role: 'assistant',
@@ -541,7 +663,7 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                   </button>
                 </div>
                 <p className="mt-5 text-sm leading-6 text-text-muted">
-                  Use the file drop zone for PDFs, TXT, MD, or JSON. Use the text form when you want to ingest plain content directly.
+                  Use the file drop zone for PDF, DOCX, TXT, MD, or JSON. Use the text form when you want to ingest plain content directly.
                 </p>
               </div>
 
@@ -590,7 +712,7 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                     <div className="mt-5 rounded-full border border-black/8 bg-[#fafafa] px-4 py-2 text-sm font-medium text-text-main">
                       Browse files
                     </div>
-                    <input ref={fileInputRef} type="file" onChange={(e) => processFile(e.target.files?.[0])} className="hidden" accept=".pdf,.txt,.md,.json" />
+                    <input ref={fileInputRef} type="file" onChange={(e) => processFile(e.target.files?.[0])} className="hidden" accept=".pdf,.docx,.txt,.md,.json" />
                   </div>
                 )}
 
@@ -652,7 +774,7 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                   {selectedDoc.source}
                 </h3>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 <button
                   onClick={() => {
                     setIsChatOpen(false)
@@ -663,6 +785,12 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                   Benchmark
                 </button>
                 <button
+                  onClick={() => handleDeleteSource(selectedDoc)}
+                  className="rounded-full border border-apple-red/20 bg-apple-red/5 px-4 py-2 text-sm font-medium text-apple-red hover:bg-apple-red/10"
+                >
+                  Delete
+                </button>
+                <button
                   onClick={() => setIsChatOpen(false)}
                   className="rounded-full border border-black/8 bg-white px-4 py-2 text-sm font-medium text-text-muted hover:text-text-main"
                 >
@@ -671,8 +799,136 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
               </div>
             </div>
 
-            <div className="grid min-h-0 flex-1 gap-0 lg:grid-cols-[1fr_380px]">
-              <div className="flex min-h-0 flex-col border-b border-black/5 bg-[#fcfcfb] lg:border-b-0 lg:border-r">
+            <div className="grid min-h-0 flex-1 gap-0 lg:grid-cols-[48%_52%]">
+              {/* LEFT: Custom Minimalist PDF Viewer (Yellow Highlights) / Text Fallback */}
+              <div className="flex min-h-0 flex-col border-b border-black/[0.06] bg-white lg:border-b-0 lg:border-r">
+                {isPdfDoc && pdfAvailable ? (
+                  <PdfViewer
+                    sourceName={selectedDoc.source}
+                    pageCount={pdfPageCount}
+                    currentPage={pdfPage}
+                    onPageChange={setPdfPage}
+                    highlightRectsByPage={highlightRectsByPage}
+                    annotatedPdfUrl={annotatedPdfUrl}
+                    isHighlighting={isAnnotatingPdf}
+                  />
+                ) : (
+                  <div className="min-h-0 flex-1 overflow-y-auto bg-[#f4f5f7] px-5 py-6">
+                    {isPdfDoc && !pdfAvailable && (
+                      <div className="mx-auto mb-4 max-w-2xl rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                        Original PDF file is not stored for this older upload. Re-upload this PDF to enable the interactive yellow-highlighted PDF viewer.
+                      </div>
+                    )}
+                    {(() => {
+                      const lowerSrc = (selectedDoc.source || '').toLowerCase()
+                      const isMdDoc = lowerSrc.endsWith('.md')
+                      const isJsonDoc = lowerSrc.endsWith('.json')
+                      const lastAssistant = [...currentMessages].reverse().find(m => m.role === 'assistant' && m.retrievedChunks?.length)
+                      const retrievedMap = new Map()
+                      if (lastAssistant?.retrievedChunks) {
+                        for (const rc of lastAssistant.retrievedChunks) {
+                          if (rc.chunk_index !== undefined && rc.chunk_index !== null) {
+                            retrievedMap.set(rc.chunk_index, rc.score)
+                          }
+                        }
+                      }
+
+                      const segments = selectedDoc.chunks?.length
+                        ? selectedDoc.chunks
+                        : (selectedDoc.full_text || '')
+                            .split(/\n{2,}/)
+                            .filter(Boolean)
+                            .map((txt, i) => ({ chunk_index: i, text: txt }))
+
+                      if (!segments.length) {
+                        return (
+                          <div className="mx-auto max-w-2xl rounded-2xl border border-dashed border-black/10 bg-white p-6 text-center text-sm text-text-muted">
+                            No document text available.
+                          </div>
+                        )
+                      }
+
+                      return (
+                        <div className="mx-auto max-w-2xl rounded-md bg-white px-7 py-7 shadow-[0_10px_36px_rgba(17,17,26,0.08)] ring-1 ring-black/[0.05]">
+                          <div className="mb-4 flex items-center justify-between border-b border-black/[0.06] pb-2.5 text-[10px] font-semibold uppercase tracking-[0.2em] text-text-muted">
+                            <span>
+                              {isMdDoc ? 'Markdown Preview' : isJsonDoc ? 'JSON Document' : lowerSrc.endsWith('.docx') ? 'Word Document (.docx)' : 'Text Document'}
+                            </span>
+                            <span>{segments.length} passage{segments.length === 1 ? '' : 's'}</span>
+                          </div>
+                          <div className="space-y-4 text-[14px] leading-7 text-text-main/90">
+                            {segments.map((seg, sIdx) => {
+                              const idx = seg.chunk_index ?? sIdx
+                              const matchedScore = retrievedMap.has(idx)
+                                ? retrievedMap.get(idx)
+                                : (lastAssistant?.retrievedChunks?.find(rc => rc.text && seg.text && seg.text.includes(rc.text.slice(0, 80)))?.score ?? null)
+                              const isHighlighted = matchedScore !== null && matchedScore !== undefined
+
+                              let jsonPretty = null
+                              if (isJsonDoc) {
+                                try {
+                                  jsonPretty = JSON.stringify(JSON.parse(seg.text), null, 2)
+                                } catch {
+                                  jsonPretty = seg.text
+                                }
+                              }
+
+                              return (
+                                <div
+                                  key={idx}
+                                  id={`reader-passage-${idx}`}
+                                  className={`transition-all ${
+                                    isHighlighted
+                                      ? 'rounded-lg border-l-4 border-amber-400 bg-[#ffeb3b]/40 px-3.5 py-2.5 text-text-main'
+                                      : ''
+                                  }`}
+                                >
+                                  {isHighlighted && (
+                                    <div className="mb-1 inline-flex items-center gap-1.5 rounded-full bg-amber-300/60 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-950">
+                                      Matched Passage {idx + 1} • {(matchedScore * 100).toFixed(0)}%
+                                    </div>
+                                  )}
+                                  {isMdDoc ? (
+                                    <div className="chat-markdown text-[14px] leading-7">
+                                      <ReactMarkdown
+                                        components={{
+                                          h1: ({ children }) => <h1 className="mb-2 mt-3 text-lg font-bold text-text-main">{children}</h1>,
+                                          h2: ({ children }) => <h2 className="mb-1.5 mt-2.5 text-base font-semibold text-text-main">{children}</h2>,
+                                          h3: ({ children }) => <h3 className="mb-1 mt-2 text-sm font-semibold text-text-main">{children}</h3>,
+                                          p: ({ children }) => <p className="mb-2 last:mb-0 leading-7">{children}</p>,
+                                          ul: ({ children }) => <ul className="my-1.5 list-disc pl-5 space-y-1">{children}</ul>,
+                                          ol: ({ children }) => <ol className="my-1.5 list-decimal pl-5 space-y-1">{children}</ol>,
+                                          strong: ({ children }) => <strong className="font-semibold text-text-main">{children}</strong>,
+                                          code: ({ inline, children }) => inline ? (
+                                            <code className="rounded bg-black/5 px-1 py-0.5 text-xs font-mono">{children}</code>
+                                          ) : (
+                                            <pre className="my-2 overflow-x-auto rounded bg-black/5 p-2.5 text-xs font-mono">{children}</pre>
+                                          ),
+                                        }}
+                                      >
+                                        {seg.text}
+                                      </ReactMarkdown>
+                                    </div>
+                                  ) : isJsonDoc ? (
+                                    <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-black/[0.03] p-2.5 font-mono text-xs leading-6 text-text-main">
+                                      {jsonPretty}
+                                    </pre>
+                                  ) : (
+                                    <div className="whitespace-pre-wrap">{seg.text}</div>
+                                  )}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )
+                    })()}
+                  </div>
+                )}
+              </div>
+
+              {/* RIGHT: Grounded Conversation */}
+              <div className="flex min-h-0 flex-col bg-[#fcfcfb]">
                 <div className="flex items-center justify-between border-b border-black/5 px-5 py-4 sm:px-6">
                   <div>
                     <div className="text-[11px] font-semibold uppercase tracking-[0.28em] text-text-muted">Conversation</div>
@@ -737,6 +993,36 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                                           {showDetectionView ? 'Markdown text' : 'Inspect signals'}
                                         </button>
                                       </div>
+
+                                      {/* Phase 3: Selective Mitigation Summary & Diff */}
+                                      {msg.mitigation?.mitigation_applied && (
+                                        <div className="mb-2.5 rounded-xl border border-apple-blue/20 bg-apple-blue/5 px-3 py-2 text-xs">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="font-semibold text-apple-blue">
+                                              Phase 3 Mitigated: {msg.mitigation.stats?.rewritten_count || 0} rewritten • {msg.mitigation.stats?.abstained_count || 0} abstained
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => setShowOriginalDiff(prev => ({ ...prev, [idx]: !prev[idx] }))}
+                                              className="text-[11px] font-medium text-text-main underline cursor-pointer"
+                                            >
+                                              {showOriginalDiff[idx] ? 'Hide original' : 'Compare original'}
+                                            </button>
+                                          </div>
+                                          {showOriginalDiff[idx] && (
+                                            <div className="mt-2 space-y-1.5 border-t border-apple-blue/15 pt-2 text-[12px]">
+                                              <div>
+                                                <span className="font-semibold text-apple-red">Original (Phase 1): </span>
+                                                <span className="text-text-muted">{msg.originalText}</span>
+                                              </div>
+                                              <div>
+                                                <span className="font-semibold text-apple-green">Mitigated (Phase 3): </span>
+                                                <span className="text-text-main">{msg.text}</span>
+                                              </div>
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
 
                                       {showDetectionView ? (
                                         <div className="text-[15px] leading-relaxed">
@@ -878,6 +1164,62 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                                       </ReactMarkdown>
                                     </div>
                                   )}
+
+                                  {/* Source Location Citations (Jump to Page + Yellow Annotate) */}
+                                  {msg.retrievedChunks?.length > 0 && (
+                                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-black/5 pt-2.5">
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted mr-1">
+                                        Sources:
+                                      </span>
+                                      {msg.retrievedChunks.map((rc, rcIdx) => {
+                                        const hasPage = typeof rc.page_number === 'number' && rc.page_number >= 1
+                                        const label = hasPage
+                                          ? `Page ${rc.page_number}`
+                                          : `Passage ${(rc.chunk_index ?? rcIdx) + 1}`
+                                        const scorePct = typeof rc.score === 'number'
+                                          ? `${(rc.score * 100).toFixed(0)}%`
+                                          : null
+                                        return (
+                                          <button
+                                            key={rcIdx}
+                                            type="button"
+                                            onClick={() => {
+                                              if (isPdfDoc) {
+                                                annotatePdfForChunks(
+                                                  selectedDoc.source,
+                                                  [rc],
+                                                  msg.originalText || msg.text
+                                                )
+                                                if (hasPage) setPdfPage(rc.page_number)
+                                              } else {
+                                                const el = document.getElementById(`reader-passage-${rc.chunk_index ?? rcIdx}`)
+                                                if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                                              }
+                                            }}
+                                            title={rc.text?.slice(0, 200)}
+                                            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-amber-300/80 bg-yellow-100/90 px-2.5 py-0.5 text-[11px] font-medium text-amber-950 hover:bg-yellow-200 transition"
+                                          >
+                                            <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                            <span>{label}</span>
+                                            {scorePct && <span className="text-amber-800/80">• {scorePct}</span>}
+                                          </button>
+                                        )
+                                      })}
+                                      {isPdfDoc && pdfAvailable && msg.retrievedChunks.length > 1 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => annotatePdfForChunks(
+                                            selectedDoc.source,
+                                            msg.retrievedChunks,
+                                            msg.originalText || msg.text
+                                          )}
+                                          className="ml-auto cursor-pointer text-[10px] font-medium text-apple-blue hover:underline"
+                                        >
+                                          Highlight all
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -912,8 +1254,19 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                         className="w-full resize-none overflow-hidden rounded-[1rem] border-0 bg-transparent px-3 py-2 text-[15px] leading-7 outline-none placeholder:text-text-muted"
                       />
                       <div className="mt-2 flex items-center justify-between gap-3 border-t border-black/5 px-1 pt-2">
-                        <div className="text-xs text-text-muted">
-                          Enter to send, Shift+Enter for a new line.
+                        <div className="flex items-center gap-3">
+                          <label className="flex cursor-pointer items-center gap-1.5 rounded-full border border-black/8 bg-[#fafafa] px-2.5 py-1 text-xs font-medium text-text-main">
+                            <input
+                              type="checkbox"
+                              checked={enableMitigation}
+                              onChange={(e) => setEnableMitigation(e.target.checked)}
+                              className="accent-apple-blue"
+                            />
+                            <span>Auto-Mitigate (Phase 3)</span>
+                          </label>
+                          <span className="hidden text-xs text-text-muted sm:inline">
+                            Enter to send, Shift+Enter for new line.
+                          </span>
                         </div>
                         <button
                           onClick={handleSendChat}
@@ -925,45 +1278,6 @@ function Workspace({ showToast, fetchStatus, onOpenBenchmark, onOpenControl, onL
                       </div>
                     </div>
                   </div>
-                </div>
-              </div>
-
-              <div className="bg-white px-5 py-5 sm:px-6">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.28em] text-text-muted">Source info</div>
-                <div className="mt-3 rounded-[1.5rem] border border-black/5 bg-[#fafafa] p-4">
-                  <div className="text-xs font-medium uppercase tracking-[0.22em] text-text-muted">Selected source</div>
-                  <div className="mt-2 break-words text-sm font-semibold text-text-main">
-                    {selectedDoc.source}
-                  </div>
-                  <div className="mt-3 text-sm leading-6 text-text-muted">
-                    {selectedDoc.chunks_count ?? 0} indexed chunks are available for grounded chat.
-                  </div>
-                </div>
-
-                <div className="mt-4 rounded-[1.5rem] border border-black/5 bg-white p-4">
-                  <div className="text-xs font-medium uppercase tracking-[0.22em] text-text-muted">Actions</div>
-                  <button
-                    onClick={() => {
-                      setIsChatOpen(false)
-                      onOpenBenchmark(selectedDoc?.source)
-                    }}
-                    className="mt-3 w-full rounded-full border border-black/8 bg-white px-4 py-3 text-sm font-medium text-text-main hover:bg-black/[0.02]"
-                  >
-                    Open benchmark
-                  </button>
-                  <button
-                    onClick={() => handleDeleteSource(selectedDoc)}
-                    className="mt-3 w-full rounded-full border border-apple-red/20 bg-apple-red/5 px-4 py-3 text-sm font-medium text-apple-red hover:bg-apple-red/10"
-                  >
-                    Delete source
-                  </button>
-                </div>
-
-                <div className="mt-4 rounded-[1.5rem] border border-black/5 bg-[#fcfcfb] p-4">
-                  <div className="text-xs font-medium uppercase tracking-[0.22em] text-text-muted">Tip</div>
-                  <p className="mt-2 text-sm leading-6 text-text-muted">
-                    Keep questions narrow for the clearest grounded answers.
-                  </p>
                 </div>
               </div>
             </div>

@@ -14,6 +14,7 @@ from src.core.llm import (
 from src.core.prompts import rag_system_instruction
 from src.core.vector_store import VectorStoreManager
 from src.services.detector import DetectorService
+from src.services.mitigator import MitigationService
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,7 @@ class RAGPipeline:
         self.chunker = SemanticChunker()
         self.vector_store = VectorStoreManager(persist_dir=persist_dir, collection_name=collection_name, force_local=force_local)
         self.detector = DetectorService()
+        self.mitigator = MitigationService()
         self.last_provider = "unknown"
         self.last_model = "unknown"
 
@@ -36,6 +38,29 @@ class RAGPipeline:
 
         if progress_callback:
             progress_callback("chunked", 35, f"Chunked document into {len(chunks)} segment(s).")
+
+        texts = [c["text"] for c in chunks]
+        metadatas = [c["metadata"] for c in chunks]
+        ids = [str(uuid.uuid4()) for _ in chunks]
+        embeddings = []
+        total_chunks = len(texts)
+        for idx, txt in enumerate(texts):
+            embeddings.append(self.get_embedding(txt))
+            if progress_callback:
+                pct = 35 + ((idx + 1) / total_chunks) * 45
+                progress_callback("embedding", round(pct, 1), f"Embedding chunk {idx + 1} of {total_chunks}.")
+        self.vector_store.add_documents(texts, embeddings, metadatas, ids)
+        if progress_callback:
+            progress_callback("saving", 92, f"Saving {len(chunks)} chunk(s) to the vector store.")
+        return len(chunks)
+
+    def ingest_pages(self, pages: list, source_name: str, progress_callback=None) -> int:
+        chunks = self.chunker.chunk_pages(pages, source_name)
+        if not chunks:
+            return 0
+
+        if progress_callback:
+            progress_callback("chunked", 35, f"Chunked document into {len(chunks)} page-aware segment(s).")
 
         texts = [c["text"] for c in chunks]
         metadatas = [c["metadata"] for c in chunks]
@@ -215,24 +240,66 @@ Answer:"""
         cleaned = re.sub(r" +([,.!?])", r"\1", cleaned).strip()
         return cleaned
 
-    def ask(self, query: str, top_k: int = 4, model_name: str = "auto", source_filter: str = None) -> dict:
+    def ask(
+        self,
+        query: str,
+        top_k: int = 4,
+        model_name: str = "auto",
+        source_filter: str = None,
+        enable_mitigation: bool = True,
+    ) -> dict:
         chunks = self.retrieve(query, top_k, source_filter)
-        answer = self.generate(query, chunks, model_name=model_name, source_name=source_filter)
+        raw_answer = self.generate(query, chunks, model_name=model_name, source_name=source_filter)
         retrieved_context = "\n\n".join(chunk["text"] for chunk in chunks)
-        
+
         # Phase 2: Live sentence-level multi-signal detection
         detection = self.detector.analyze_answer(
             query=query,
-            answer=answer,
+            answer=raw_answer,
             retrieved_chunks=chunks,
         )
 
+        # Phase 3: Selective segment-level mitigation (only when flagged)
+        final_answer = raw_answer
+        if enable_mitigation and detection.get("has_hallucination"):
+            def _mitigate_generate(prompt: str, system_inst: str) -> str:
+                text, _, _ = call_with_fallback(prompt, system_inst, model_name=model_name)
+                return text
+
+            mitigation = self.mitigator.mitigate_answer(
+                query=query,
+                answer=raw_answer,
+                detection_result=detection,
+                retrieve_fn=self.retrieve,
+                generate_fn=_mitigate_generate,
+                source_filter=source_filter,
+            )
+            final_answer = mitigation.get("mitigated_answer") or raw_answer
+        else:
+            total_sents = detection.get("total_sentences", len(detection.get("sentences", [])))
+            mitigation = {
+                "enabled": bool(enable_mitigation),
+                "original_answer": raw_answer,
+                "mitigated_answer": raw_answer,
+                "mitigation_applied": False,
+                "stats": {
+                    "total_sentences": total_sents,
+                    "kept_count": total_sents,
+                    "rewritten_count": 0,
+                    "abstained_count": 0,
+                    "mitigation_latency_ms": 0.0,
+                },
+                "sentences": [],
+            }
+
         return {
             "query": query,
-            "answer": answer,
+            "answer": final_answer,
+            "original_answer": raw_answer,
             "retrieved_chunks": chunks,
             "retrieved_context": retrieved_context,
             "model_used": self.last_model if self.last_model != "unknown" else model_name,
             "provider_used": self.last_provider,
             "detection": detection,
+            "mitigation": mitigation,
         }

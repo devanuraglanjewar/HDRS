@@ -64,3 +64,22 @@ Format your output as a valid JSON object with the following structure:
 }}
 Return ONLY the JSON object. Do not add any explanation or markdown.
 """
+
+
+def sentence_mitigation_prompt(sentence: str, evidence: str, original_query: str = "") -> str:
+    """Prompt for Phase 3 selective sentence-level regeneration conditioned strictly on new evidence."""
+    query_line = f"Original User Question: {original_query}\n" if original_query else ""
+    return (
+        "You are a strict fact-checking editor. Rewrite ONLY the single target claim below "
+        "using ONLY facts explicitly stated in the Source Evidence.\n"
+        "Rules:\n"
+        "1. Preserve the concise, natural tone of a single sentence.\n"
+        "2. Do NOT add any facts, numbers, names, or assumptions not directly supported by the Source Evidence.\n"
+        "3. Do NOT mention chunks, passage numbers, or dataset IDs.\n"
+        "4. If the Source Evidence does NOT support the claim or lacks enough information to rewrite it factually, "
+        "reply with exactly: ABSTAIN\n\n"
+        f"{query_line}"
+        f"Flagged Claim: {sentence}\n\n"
+        f"Source Evidence:\n{evidence}\n\n"
+        "Output ONLY the single rewritten factual sentence, or ABSTAIN:"
+    )

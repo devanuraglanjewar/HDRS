@@ -32,6 +32,7 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
   const [detectorMetrics, setDetectorMetrics] = useState(null)
   const [isTrainingDetector, setIsTrainingDetector] = useState(false)
   const [activeBenchmarkTab, setActiveBenchmarkTab] = useState('evaluation') // 'evaluation' | 'phase2_signals'
+  const [mitigateBenchmark, setMitigateBenchmark] = useState(false)
 
   const activeSource = selectedSource || benchmarkSource || null
   const isSourceScoped = Boolean(activeSource && activeSource.trim())
@@ -221,6 +222,7 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
     const formData = new FormData()
     formData.append('num_samples', samples)
     formData.append('model_name', 'auto')
+    formData.append('mitigate', mitigateBenchmark ? 'true' : 'false')
     if (activeSource) {
       formData.append('source_filter', activeSource)
     }
@@ -479,6 +481,17 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
               </select>
             </div>
 
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-border-light bg-surface-light px-3 py-2 text-xs font-medium text-text-main">
+              <input
+                type="checkbox"
+                checked={mitigateBenchmark}
+                onChange={(e) => setMitigateBenchmark(e.target.checked)}
+                disabled={status.status === 'running'}
+                className="accent-apple-blue"
+              />
+              <span>Phase 3 Mitigation</span>
+            </label>
+
             <button
               onClick={handleRunBenchmark}
               disabled={status.status === 'running'}
@@ -550,8 +563,8 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
                   }}
                   title={`Open report for ${doc.source}`}
                   className={`text-left rounded-2xl border p-4 min-w-0 transition-colors duration-150 ease-in-out ${isActive
-                      ? 'border-apple-blue bg-apple-blue/5 shadow-sm'
-                      : 'border-border-light bg-white hover:shadow-sm hover:border-black/5'
+                    ? 'border-apple-blue bg-apple-blue/5 shadow-sm'
+                    : 'border-border-light bg-white hover:shadow-sm hover:border-black/5'
                     }`}
                 >
                   <div className="flex items-center justify-between gap-3">
@@ -586,11 +599,10 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
         <div className="flex items-center gap-2">
           <button
             onClick={() => setActiveBenchmarkTab('evaluation')}
-            className={`rounded-xl px-4 py-2 text-xs font-bold transition-all cursor-pointer ${
-              activeBenchmarkTab === 'evaluation'
+            className={`rounded-xl px-4 py-2 text-xs font-bold transition-all cursor-pointer ${activeBenchmarkTab === 'evaluation'
                 ? 'bg-text-main text-white shadow-sm'
                 : 'bg-surface-light text-text-muted hover:bg-black/5'
-            }`}
+              }`}
           >
             <i className="fa-solid fa-chart-pie mr-1.5" />
             Phase 1: LLM Judge Benchmark
@@ -600,11 +612,10 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
               setActiveBenchmarkTab('phase2_signals')
               fetchDetectorMetrics()
             }}
-            className={`rounded-xl px-4 py-2 text-xs font-bold transition-all cursor-pointer ${
-              activeBenchmarkTab === 'phase2_signals'
+            className={`rounded-xl px-4 py-2 text-xs font-bold transition-all cursor-pointer ${activeBenchmarkTab === 'phase2_signals'
                 ? 'bg-apple-blue text-white shadow-sm'
                 : 'bg-surface-light text-text-muted hover:bg-black/5'
-            }`}
+              }`}
           >
             <i className="fa-solid fa-diagram-project mr-1.5" />
             Phase 2: Multi-Signal Fusion Table
@@ -706,11 +717,10 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
                     return (
                       <tr
                         key={idx}
-                        className={`transition-colors ${
-                          isFused
+                        className={`transition-colors ${isFused
                             ? 'bg-apple-blue/5 font-semibold text-text-main'
                             : 'hover:bg-black/[0.01] text-text-dark'
-                        }`}
+                          }`}
                       >
                         <td className="py-3.5 px-4 font-bold flex items-center gap-2">
                           {isFused && <i className="fa-solid fa-award text-apple-blue" />}
@@ -844,6 +854,40 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
             </div>
           </div>
 
+          {results.summary.mitigation_enabled && (
+            <div className="lg:col-span-12 apple-panel border-apple-blue/20 bg-apple-blue/[0.03] p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-apple-blue/15">
+                <div className="flex items-center gap-2">
+                  <span className="rounded-full bg-apple-blue/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-apple-blue">
+                    Phase 3 Active
+                  </span>
+                  <h4 className="text-sm font-bold text-text-main">Selective Mitigation Summary</h4>
+                </div>
+                <span className="text-[11px] text-text-muted">
+                  Avg Mitigation Overhead: <strong className="text-text-main">{results.summary.avg_mitigation_latency ?? 0}s</strong>/question
+                </span>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-xl bg-white p-3 border border-border-light">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">Mitigation Triggered</div>
+                  <div className="mt-1 text-lg font-extrabold text-text-main">{results.summary.mitigation_triggered_count ?? 0} Qs</div>
+                </div>
+                <div className="rounded-xl bg-white p-3 border border-border-light">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">Rewritten Sentences</div>
+                  <div className="mt-1 text-lg font-extrabold text-apple-blue">{results.summary.rewritten_sentences_count ?? 0}</div>
+                </div>
+                <div className="rounded-xl bg-white p-3 border border-border-light">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">Abstained Sentences</div>
+                  <div className="mt-1 text-lg font-extrabold text-apple-yellow">{results.summary.abstained_sentences_count ?? 0}</div>
+                </div>
+                <div className="rounded-xl bg-white p-3 border border-border-light">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">Abstention Rate</div>
+                  <div className="mt-1 text-lg font-extrabold text-text-main">{results.summary.abstention_rate ?? 0}%</div>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="lg:col-span-12 apple-panel p-5 sm:p-6">
             <div className="border-b border-border-light pb-4 mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
@@ -881,32 +925,29 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
               <div className="flex items-center gap-1.5 rounded-xl border border-border-light bg-base-light p-1">
                 <button
                   onClick={() => setCaseFilter('all')}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
-                    caseFilter === 'all'
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${caseFilter === 'all'
                       ? 'bg-white text-text-main shadow-xs'
                       : 'text-text-muted hover:text-text-main'
-                  }`}
+                    }`}
                 >
                   All ({caseCounts.all})
                 </button>
                 <button
                   onClick={() => setCaseFilter('hallucinated')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
-                    caseFilter === 'hallucinated'
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${caseFilter === 'hallucinated'
                       ? 'bg-apple-red text-white shadow-xs'
                       : 'text-apple-red hover:bg-apple-red/10'
-                  }`}
+                    }`}
                 >
                   <i className="fa-solid fa-triangle-exclamation text-[10px]"></i>
                   Hallucinated ({caseCounts.hallucinated})
                 </button>
                 <button
                   onClick={() => setCaseFilter('grounded')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
-                    caseFilter === 'grounded'
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${caseFilter === 'grounded'
                       ? 'bg-apple-green text-white shadow-xs'
                       : 'text-apple-green hover:bg-apple-green/10'
-                  }`}
+                    }`}
                 >
                   <i className="fa-solid fa-circle-check text-[10px]"></i>
                   Grounded ({caseCounts.grounded})
@@ -984,11 +1025,10 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
 
                         {/* Status Badge */}
                         <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
-                          <div className={`flex items-center gap-1.5 border px-3 py-1.5 rounded-full text-[10px] font-bold ${
-                            ex.has_hallucination
+                          <div className={`flex items-center gap-1.5 border px-3 py-1.5 rounded-full text-[10px] font-bold ${ex.has_hallucination
                               ? 'text-apple-red border-apple-red/20 bg-apple-red/5'
                               : 'text-apple-green border-apple-green/20 bg-apple-green/5'
-                          }`}>
+                            }`}>
                             <i className={`fa-solid ${ex.has_hallucination ? 'fa-triangle-exclamation' : 'fa-circle-check'}`}></i>
                             {ex.has_hallucination
                               ? `Hallucination (${sHallu}/${sTotal} sentences)`
@@ -1029,8 +1069,17 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
                             {Array.isArray(ex.sentences) && ex.sentences.length > 0 ? (
                               ex.sentences.map((s, sIdx) => {
                                 const isHallucinated = s.label === 'hallucinated'
+                                const isAbstained = s.label === 'abstained'
                                 return (
-                                  <span key={sIdx} className={`judged-sentence ${isHallucinated ? 'hallucinated' : 'factual'}`}>
+                                  <span
+                                    key={sIdx}
+                                    className={`judged-sentence ${isHallucinated
+                                        ? 'hallucinated'
+                                        : isAbstained
+                                          ? 'rounded bg-amber-100 px-1 text-amber-950'
+                                          : 'factual'
+                                      }`}
+                                  >
                                     {s.sentence}{' '}
                                     <span className="sentence-tooltip">
                                       <strong className={`${isHallucinated ? 'text-apple-red' : 'text-apple-green'} block font-bold mb-1`}>
@@ -1081,11 +1130,10 @@ function BenchmarkPanel({ showToast, fetchStatus, benchmarkSource, onSelectSourc
                           {showEllipsisBefore && <span className="px-1 text-xs text-text-muted">...</span>}
                           <button
                             onClick={() => setCasePage(p)}
-                            className={`h-8 w-8 rounded-lg text-xs font-bold transition-all ${
-                              casePage === p
+                            className={`h-8 w-8 rounded-lg text-xs font-bold transition-all ${casePage === p
                                 ? 'bg-text-main text-white shadow-xs'
                                 : 'border border-border-light bg-white text-text-main hover:bg-base-light'
-                            }`}
+                              }`}
                           >
                             {p}
                           </button>

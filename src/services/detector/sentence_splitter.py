@@ -23,8 +23,8 @@ def split_into_sentences(text: str) -> list[str]:
 
     sentences = []
     for line in raw_lines:
-        # Check if line is a bullet or numbered list item
-        bullet_match = re.match(r"^(\d+[\.\)]|[\*\-\•])\s*(.+)$", line)
+        # Check if line is a bullet or numbered list item (do not strip '**bold**' markdown as a '*' bullet)
+        bullet_match = re.match(r"^(\d+[\.\)]|(?<!\*)\*(?!\*)|[\-\•])\s*(.+)$", line)
         if bullet_match:
             content = bullet_match.group(2).strip()
             # Split inside the bullet if it contains multiple sentences
@@ -50,9 +50,11 @@ def _split_line_into_sentences(line: str) -> list[str]:
     buffer = ""
     for part in parts:
         candidate = f"{buffer} {part}".strip() if buffer else part
-        # Check if last word before punctuation was an abbreviation
+        # Check if last word before punctuation was an abbreviation or single-letter initial (e.g., "P.", "J.")
         last_word_match = re.search(r"\b([A-Za-z]+)\.$", candidate)
-        if last_word_match and last_word_match.group(1).lower() in COMMON_ABBREVIATIONS:
+        last_word = last_word_match.group(1) if last_word_match else ""
+        is_initial = len(last_word) == 1 and last_word.isupper()
+        if last_word_match and (last_word.lower() in COMMON_ABBREVIATIONS or is_initial):
             buffer = candidate
         else:
             merged.append(candidate)

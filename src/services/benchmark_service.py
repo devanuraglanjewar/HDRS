@@ -525,13 +525,30 @@ def _should_pace_benchmark(model_name: str) -> bool:
 
 
 def evaluate_sentence_level(context: str, answer: str, rate_limiter=None):
+    # Safe Phase 3 abstentions are NOT hallucinations; do not let the judge mislabel them.
+    from src.core.settings import MITIGATION_ABSTAIN_TEXT
+    abstain_norm = (MITIGATION_ABSTAIN_TEXT or "").strip().lower()
+    ans_clean = (answer or "").strip()
+    if abstain_norm and ans_clean.lower() == abstain_norm:
+        return (
+            [{"sentence": ans_clean, "label": "abstained", "reason": "Safe Phase 3 abstention (unverified claim withheld)."}],
+            "abstain_policy",
+        )
+
     prompt = judge_prompt(context, answer)
 
     def _parse_json_response(text: str) -> list:
         text = re.sub(r"```json\s*", "", text)
         text = re.sub(r"```\s*", "", text)
         data = json.loads(text.strip())
-        return data.get("sentences", [])
+        parsed = data.get("sentences", [])
+        # Never let an LLM judge mislabel a safe Phase 3 abstention sentence as hallucinated.
+        for item in parsed:
+            s_norm = (item.get("sentence") or "").strip().lower()
+            if abstain_norm and (s_norm == abstain_norm or "could not be verified in the provided source" in s_norm):
+                item["label"] = "abstained"
+                item["reason"] = "Safe Phase 3 abstention (unverified claim withheld)."
+        return parsed
 
     def _fallback_eval(error) -> tuple[list, str]:
         sentences = re.split(r"(?<=[.?!])\s+", answer)
@@ -600,7 +617,7 @@ def evaluate_sentence_level(context: str, answer: str, rate_limiter=None):
     return _fallback_eval(last_error or "no judge provider configured")
 
 
-def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter: str = None):
+def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter: str = None, mitigate: bool = False):
     temp_workdir = None
     try:
         update_status("running", 0.0, 0, num_samples, message="Starting benchmark.")
@@ -671,9 +688,13 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
 
         labeled_dataset = [None] * total_samples
         latencies = []
+        mitigation_times = []
         total_sentences = 0
         hallucinated_sentences = 0
         hallucinated_answers = 0
+        rewritten_total = 0
+        abstained_total = 0
+        mitigation_triggered_count = 0
 
         # Vector store may not be thread-safe; serialize retrievals with a lock to be conservative.
         vector_lock = threading.Lock()
@@ -681,7 +702,7 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
         progress_lock = threading.Lock()
 
         def worker(idx, sample):
-            nonlocal total_sentences, hallucinated_sentences, hallucinated_answers
+            nonlocal total_sentences, hallucinated_sentences, hallucinated_answers, rewritten_total, abstained_total, mitigation_triggered_count
             question = sample["question"]
             ref_knowledge = sample.get("reference_knowledge") or sample.get("knowledge", "")
             start_time = time.time()
@@ -699,8 +720,35 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
 
                 # Generation timing
                 gen_start = time.time()
-                generated_answer = pipeline.generate(question, retrieved_chunks, model_name=model_name)
+                raw_answer = pipeline.generate(question, retrieved_chunks, model_name=model_name)
                 gen_time = time.time() - gen_start
+
+                generated_answer = raw_answer
+                mitigation_time = 0.0
+                mitigation_info = None
+                if mitigate and isinstance(raw_answer, str) and not raw_answer.startswith("Error generating answer:"):
+                    mit_start = time.time()
+                    detection = pipeline.detector.analyze_answer(question, raw_answer, retrieved_chunks)
+                    if detection.get("has_hallucination"):
+                        def _locked_retrieve(q, top_k=3, source_filter=None):
+                            with vector_lock:
+                                return pipeline.retrieve(q, top_k=top_k, source_filter=source_filter)
+
+                        def _mitigate_gen(prompt, system_inst):
+                            from src.core.llm import call_with_fallback
+                            text, _, _ = call_with_fallback(prompt, system_inst, model_name=model_name)
+                            return text
+
+                        mitigation_info = pipeline.mitigator.mitigate_answer(
+                            query=question,
+                            answer=raw_answer,
+                            detection_result=detection,
+                            retrieve_fn=_locked_retrieve,
+                            generate_fn=_mitigate_gen,
+                            source_filter=source_filter if source_mode else None,
+                        )
+                        generated_answer = mitigation_info.get("mitigated_answer") or raw_answer
+                    mitigation_time = time.time() - mit_start
 
                 retrieved_context_text = "\n\n".join([c.get("text", "") for c in retrieved_chunks])
                 judge_context, judge_context_source = _build_judge_context(retrieved_context_text, ref_knowledge)
@@ -723,7 +771,12 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
 
                 # Derive category after generation: if answer clearly abstains, mark as 'abstain'
                 generated_lower = (generated_answer or "").lower()
-                abstain_phrases = ["i don't know", "i do not know", "cannot find", "no information", "not found", "i'm not sure", "i am not sure", "can't find", "cannot answer", "no relevant information"]
+                abstain_phrases = [
+                    "i don't know", "i do not know", "cannot find", "no information",
+                    "not found", "i'm not sure", "i am not sure", "can't find",
+                    "cannot answer", "no relevant information",
+                    "could not be verified in the provided source",
+                ]
                 category = sample.get("category", "unknown")
                 try:
                     if any(p in generated_lower for p in abstain_phrases):
@@ -738,11 +791,14 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
                     "category": category,
                     "generation_method": sample.get("generation_method", "unknown"),
                     "generation_time": round(gen_time, 3),
+                    "mitigation_time": round(mitigation_time, 3),
                     "judge_time": round(judge_time, 3),
                     "retrieved_context": retrieved_context_text,
                     "judge_context": judge_context,
                     "judge_context_source": judge_context_source,
+                    "original_answer": raw_answer,
                     "generated_answer": generated_answer,
+                    "mitigation_stats": (mitigation_info or {}).get("stats"),
                     "sentences": eval_sentences,
                     "judge_method": judge_method,
                     "has_hallucination": has_hallucination,
@@ -756,6 +812,13 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
                             hallucinated_sentences += 1
                     if has_hallucination:
                         hallucinated_answers += 1
+                    if mitigation_info and mitigation_info.get("mitigation_applied"):
+                        mitigation_triggered_count += 1
+                        stats = mitigation_info.get("stats") or {}
+                        rewritten_total += int(stats.get("rewritten_count", 0))
+                        abstained_total += int(stats.get("abstained_count", 0))
+                    if mitigate:
+                        mitigation_times.append(mitigation_time)
 
                 return entry, total_latency
 
@@ -814,6 +877,8 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
         sentence_hallucination_rate = (hallucinated_sentences / total_sentences * 100) if total_sentences > 0 else 0
         answer_hallucination_rate = (hallucinated_answers / valid_count * 100) if valid_count > 0 else 0
         avg_latency = sum(latencies) / len(latencies) if latencies else 0
+        abstention_rate = (abstained_total / total_sentences * 100) if total_sentences > 0 else 0.0
+        avg_mitigation_latency = (sum(mitigation_times) / len(mitigation_times)) if mitigation_times else 0.0
         summary = {
             "total_questions": valid_count,
             "total_sentences": total_sentences,
@@ -823,6 +888,12 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
             "hallucinated_answers_count": hallucinated_answers,
             "answer_hallucination_rate": round(answer_hallucination_rate, 2),
             "average_latency": round(avg_latency, 3),
+            "mitigation_enabled": bool(mitigate),
+            "mitigation_triggered_count": mitigation_triggered_count,
+            "rewritten_sentences_count": rewritten_total,
+            "abstained_sentences_count": abstained_total,
+            "abstention_rate": round(abstention_rate, 2),
+            "avg_mitigation_latency": round(avg_mitigation_latency, 3),
             "benchmark_scope": benchmark_label,
             "source_filter": source_filter if source_mode else None,
             "mode": "source_scoped" if source_mode else "halueval_baseline",

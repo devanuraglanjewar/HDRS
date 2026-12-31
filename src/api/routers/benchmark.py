@@ -42,14 +42,22 @@ def trigger_benchmark(
     num_samples: int = Form(50),
     model_name: str = Form("auto"),
     source_filter: str = Form(None),
+    mitigate: bool = Form(False),
 ):
     status = get_status()
     if status["status"] == "running":
         return {"status": "already_running", "message": "A benchmark run is already in progress."}
 
-    background_tasks.add_task(run_benchmark, num_samples=num_samples, model_name=model_name, source_filter=source_filter)
+    background_tasks.add_task(
+        run_benchmark,
+        num_samples=num_samples,
+        model_name=model_name,
+        source_filter=source_filter,
+        mitigate=mitigate,
+    )
     scope = source_filter.strip() if source_filter and source_filter.strip() else "HaluEval QA dataset"
-    return {"status": "started", "message": f"Benchmark triggered with {num_samples} samples using {model_name} for {scope}."}
+    mode_note = " with Phase 3 mitigation" if mitigate else ""
+    return {"status": "started", "message": f"Benchmark triggered with {num_samples} samples using {model_name} for {scope}{mode_note}."}
 
 
 @router.get("/benchmark/status")

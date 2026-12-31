@@ -43,7 +43,8 @@ def compute_sentence_consistency(
     if not alternative_samples:
         return 0.5
 
-    sent_clean = sentence.strip()
+    import unicodedata
+    sent_clean = unicodedata.normalize("NFKC", sentence).strip()
     sent_lower = sent_clean.lower()
     sent_embedding = embed_text(sent_clean)
     sent_tokens = re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", sent_lower)
@@ -61,7 +62,8 @@ def compute_sentence_consistency(
         elif idx > 0 and w_clean[0].isupper() and w_clean.lower() not in STOPWORDS:
             entities.append(w_clean.lower())
 
-    combined_context = " ".join(alternative_samples).lower()
+    normalized_samples = [unicodedata.normalize("NFKC", s) for s in alternative_samples if s]
+    combined_context = " ".join(normalized_samples).lower()
 
     # Dynamic entity-anchor verification across all samples
     if entities:
@@ -71,7 +73,7 @@ def compute_sentence_consistency(
         entity_penalty = 0.0
 
     sample_agreements = []
-    for sample in alternative_samples:
+    for sample in normalized_samples:
         if not sample or not sample.strip():
             continue
 
@@ -84,6 +86,23 @@ def compute_sentence_consistency(
 
         # Combine dense semantic similarity (70%) and lexical content coverage (30%)
         sample_agreement = 0.70 * cos_sim + 0.30 * overlap
+
+        # Also check the best-matching line/sentence inside the sample so short factual
+        # claims (e.g., author names, titles, dates) are not diluted by surrounding text.
+        if entity_penalty == 0.0 and content_tokens:
+            content_set = set(content_tokens)
+            for unit in re.split(r"\n+|(?<=[.!?])\s+", sample):
+                u = unit.strip()
+                if len(u) < 8:
+                    continue
+                u_tokens = set(re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", u.lower()))
+                u_overlap = len(content_set.intersection(u_tokens)) / len(content_set)
+                if u_overlap >= 0.45:
+                    u_cos = _cosine_similarity(sent_embedding, embed_text(u))
+                    u_agree = 0.65 * u_cos + 0.35 * u_overlap
+                    if u_agree > sample_agreement:
+                        sample_agreement = u_agree
+
         sample_agreements.append(max(0.0, min(1.0, sample_agreement)))
 
     if not sample_agreements:

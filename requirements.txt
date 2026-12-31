@@ -25,6 +25,8 @@ scipy>=1.12.0
 
 # ── PDF & Document Parsing ────────────────────────────────────────────────────
 pypdf>=4.1.0
+pymupdf>=1.24.0
+python-docx>=1.1.0
 
 # ── HTTP Clients ───────────────────────────────────────────────────────────────
 # Used for Gemini/Nemotron integrations and Supabase REST persistence. No

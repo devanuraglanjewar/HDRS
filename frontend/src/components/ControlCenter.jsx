@@ -177,7 +177,7 @@ function ControlCenter({ status, fetchStatus, showToast, onLibraryEmpty, onBench
                 type="file" 
                 ref={fileInputRef}
                 onChange={handleFileChange}
-                accept=".pdf,.txt,.md,.json"
+                accept=".pdf,.docx,.txt,.md,.json"
                 className="hidden" 
               />
             </div>

@@ -64,3 +64,12 @@ LLM_CALL_TIMEOUT = int(os.getenv("LLM_CALL_TIMEOUT", "180"))
 JUDGE_CALL_TIMEOUT = int(os.getenv("JUDGE_CALL_TIMEOUT", "180"))
 # Per-sample hard timeout: maximum wall-clock seconds allowed per sample before it's cancelled and recorded as failed.
 PER_SAMPLE_TIMEOUT = int(os.getenv("PER_SAMPLE_TIMEOUT", "300"))
+
+# ── Phase 3: Selective Mitigation ──────────────────────────────────────────────
+MITIGATION_RISK_THRESHOLD = float(os.getenv("MITIGATION_RISK_THRESHOLD", "0.50"))
+MITIGATION_EVIDENCE_THRESHOLD = float(os.getenv("MITIGATION_EVIDENCE_THRESHOLD", "0.45"))
+MITIGATION_TOP_K = int(os.getenv("MITIGATION_TOP_K", "3"))
+MITIGATION_ABSTAIN_TEXT = os.getenv(
+    "MITIGATION_ABSTAIN_TEXT",
+    "This detail could not be verified in the provided source.",
+)

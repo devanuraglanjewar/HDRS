@@ -54,7 +54,32 @@ def compute_sentence_grounding(
 
         # Grounding combines semantic embedding proximity (70%) and lexical overlap (30%)
         combined = 0.70 * cos_sim + 0.30 * overlap
-        chunk_scores.append(combined)
+
+        # Also check best matching line/sentence inside the chunk to avoid dilution
+        # on short factual answers (e.g., author names, dates, titles, exact numbers).
+        import re as _re
+        sub_units = [
+            u.strip()
+            for u in _re.split(r"\n+|(?<=[.!?])\s+", chunk_text)
+            if len(u.strip()) >= 8
+        ]
+        best_unit_score = 0.0
+        for unit in sub_units[:25]:
+            unit_words = set(re_tokenize(unit))
+            if not sent_words or not unit_words:
+                continue
+            unit_overlap = len(sent_words.intersection(unit_words)) / len(sent_words)
+            if unit_overlap >= 0.45:
+                unit_cos = _cosine_similarity(sent_embedding, embed_text(unit))
+                unit_combined = 0.60 * unit_cos + 0.40 * unit_overlap
+                if unit_combined > best_unit_score:
+                    best_unit_score = unit_combined
+
+        # Exact-span boost when virtually all distinctive terms of the claim appear verbatim
+        if overlap >= 0.85 and len(sent_words) >= 2:
+            combined = max(combined, 0.82 * overlap + 0.18 * max(cos_sim, 0.6))
+
+        chunk_scores.append(max(combined, best_unit_score))
 
     if not chunk_scores:
         return 0.0
@@ -76,6 +101,13 @@ def compute_grounding_risk(grounding_score: float) -> float:
 def re_tokenize(text: str) -> List[str]:
     """Helper to tokenize text into lowercase word stems/tokens, filtering trivial stopwords."""
     import re
-    stopwords = {"the", "a", "an", "is", "are", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with"}
-    tokens = re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", text.lower())
+    import unicodedata
+    # Normalize PDF ligatures (e.g., 'ﬁ' -> 'fi', 'ﬂ' -> 'fl') so extracted PDF text matches LLM output
+    normalized = unicodedata.normalize("NFKC", text or "").lower()
+    stopwords = {
+        "the", "a", "an", "is", "are", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with",
+        "paper", "document", "study", "source", "this", "that", "these", "those", "from", "by", "as", "be",
+        "author", "authors", "title", "name", "names", "according", "based", "states", "mentions", "shows",
+    }
+    tokens = re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", normalized)
     return [t for t in tokens if t not in stopwords]
