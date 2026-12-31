@@ -108,6 +108,46 @@ def get_status() -> dict:
 
 _source_sample_cache = {}
 _halueval_cache = []
+REPORTS_DIR = os.path.join(DATA_DIR, "benchmark_reports")
+
+
+def _scope_report_path(source_filter: str = None) -> str:
+    scope = (source_filter or "").strip()
+    if not scope:
+        safe_name = "halueval_baseline"
+    else:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", scope).strip("._") or "source_report"
+    return os.path.join(REPORTS_DIR, f"{safe_name}.json")
+
+
+def save_scoped_report(summary: dict, dataset: list):
+    os.makedirs(REPORTS_DIR, exist_ok=True)
+    source_filter = summary.get("source_filter") if summary.get("mode") == "source_scoped" else None
+    path = _scope_report_path(source_filter)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"summary": summary, "dataset": dataset}, f, indent=2)
+
+
+def load_scoped_report(source_filter: str = None):
+    path = _scope_report_path(source_filter)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "summary" in data and "dataset" in data:
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def delete_scoped_report(source_filter: str = None) -> bool:
+    path = _scope_report_path(source_filter)
+    if os.path.exists(path):
+        os.remove(path)
+        return True
+    return False
 
 
 def reset_benchmark_artifacts():
@@ -119,6 +159,14 @@ def reset_benchmark_artifacts():
                 os.remove(path)
         except Exception:
             pass
+    if os.path.isdir(REPORTS_DIR):
+        for fname in os.listdir(REPORTS_DIR):
+            fpath = os.path.join(REPORTS_DIR, fname)
+            try:
+                if os.path.isfile(fpath):
+                    os.remove(fpath)
+            except Exception:
+                pass
 
 
 def download_halueval_subset(num_samples: int = 50) -> list:
@@ -904,6 +952,7 @@ def run_benchmark(num_samples: int = 50, model_name: str = "auto", source_filter
             json.dump(summary, f, indent=2)
         with open(LABELED_DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(labeled_dataset, f, indent=2)
+        save_scoped_report(summary, labeled_dataset)
 
         # Local files remain the durable fallback; cloud persistence is
         # best-effort and must not turn a completed benchmark into a failure.

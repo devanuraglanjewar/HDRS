@@ -88,6 +88,145 @@ def clear_database(request: Request):
         raise HTTPException(status_code=500, detail=str(error))
 
 
+@router.get("/db/inspect")
+def inspect_vector_database(
+    request: Request,
+    source: str | None = None,
+    search: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+    include_embeddings: bool = True,
+):
+    pipeline = request.app.state.pipeline
+    try:
+        store = getattr(pipeline.vector_store, "store", None)
+        collection_obj = getattr(store, "collection", None)
+        collection_name = getattr(collection_obj, "name", "rag_documents")
+        connection_mode = getattr(
+            store,
+            "connection_mode",
+            "local_fallback" if pipeline.vector_store.use_fallback else "local_persistent",
+        )
+
+        try:
+            data = pipeline.vector_store.get_all(include_embeddings=include_embeddings) or {}
+        except TypeError:
+            data = pipeline.vector_store.get_all() or {}
+        documents = data.get("documents") or []
+        metadatas = data.get("metadatas") or []
+        ids = data.get("ids") or []
+        embeddings = data.get("embeddings") if include_embeddings else []
+        if embeddings is None:
+            embeddings = []
+
+        source_stats = {}
+        filtered_indices = []
+        search_q = (search or "").strip().lower()
+        embedding_dimension = None
+
+        for idx, doc_text in enumerate(documents):
+            meta = metadatas[idx] if idx < len(metadatas) and isinstance(metadatas[idx], dict) else {}
+            src = meta.get("source", "Unknown Document")
+            doc_page = meta.get("page")
+
+            entry = source_stats.setdefault(src, {"source": src, "chunks_count": 0, "pages": set()})
+            entry["chunks_count"] += 1
+            if doc_page is not None:
+                entry["pages"].add(doc_page)
+
+            if embedding_dimension is None and idx < len(embeddings) and embeddings[idx] is not None:
+                try:
+                    embedding_dimension = len(embeddings[idx])
+                except TypeError:
+                    pass
+
+            if source and source != "all" and src != source:
+                continue
+
+            rec_id = ids[idx] if idx < len(ids) else f"chunk_{idx}"
+            if search_q:
+                haystack = f"{doc_text or ''} {src} {rec_id}".lower()
+                if search_q not in haystack:
+                    continue
+
+            chunk_idx = meta.get("chunk_index", idx)
+            filtered_indices.append((src, chunk_idx if isinstance(chunk_idx, int) else 0, idx))
+
+        filtered_indices.sort(key=lambda item: (item[0], item[1]))
+
+        safe_page_size = max(1, min(page_size, 500))
+        total_filtered = len(filtered_indices)
+        total_pages = max(1, (total_filtered + safe_page_size - 1) // safe_page_size)
+        safe_page = max(1, min(page, total_pages))
+        start_idx = (safe_page - 1) * safe_page_size
+        end_idx = start_idx + safe_page_size
+        page_slice = filtered_indices[start_idx:end_idx]
+
+        records = []
+        for _, _, orig_idx in page_slice:
+            meta = metadatas[orig_idx] if orig_idx < len(metadatas) and isinstance(metadatas[orig_idx], dict) else {}
+            src = meta.get("source", "Unknown Document")
+            raw_emb = embeddings[orig_idx] if include_embeddings and orig_idx < len(embeddings) else None
+            emb_list = None
+            emb_preview = None
+            emb_dim = 0
+            if raw_emb is not None:
+                try:
+                    emb_list = [round(float(x), 6) for x in raw_emb]
+                    emb_dim = len(emb_list)
+                    emb_preview = [round(x, 4) for x in emb_list[:6]]
+                except Exception:
+                    emb_list = None
+
+            records.append({
+                "id": ids[orig_idx] if orig_idx < len(ids) else f"chunk_{orig_idx}",
+                "source": src,
+                "chunk_index": meta.get("chunk_index", orig_idx),
+                "page": meta.get("page"),
+                "text": documents[orig_idx] or "",
+                "metadata": meta,
+                "embedding_dim": emb_dim,
+                "embedding_preview": emb_preview,
+                "embedding": emb_list,
+            })
+
+        sources_summary = [
+            {
+                "source": s["source"],
+                "chunks_count": s["chunks_count"],
+                "pages": sorted(s["pages"]) if s["pages"] else [],
+            }
+            for s in sorted(source_stats.values(), key=lambda x: x["source"].lower())
+        ]
+
+        dim_label = f"float32[{embedding_dimension}]" if embedding_dimension else "float32[]"
+        schema_fields = [
+            {"name": "id", "type": "uuid (string)", "role": "Primary Key"},
+            {"name": "embedding", "type": dim_label, "role": "Dense Vector Index"},
+            {"name": "document", "type": "text", "role": "Chunk Content"},
+            {"name": "metadata.source", "type": "string", "role": "Partition / Table"},
+            {"name": "metadata.chunk_index", "type": "integer", "role": "Chunk Order"},
+            {"name": "metadata.page", "type": "integer | null", "role": "PDF Page"},
+        ]
+
+        return {
+            "collection_name": collection_name,
+            "connection_mode": connection_mode,
+            "embedding_dimension": embedding_dimension,
+            "total_chunks": len(documents),
+            "total_sources": len(sources_summary),
+            "total_filtered": total_filtered,
+            "page": safe_page,
+            "page_size": safe_page_size,
+            "total_pages": total_pages,
+            "schema": schema_fields,
+            "sources": sources_summary,
+            "records": records,
+        }
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
+
+
 @router.delete("/documents/{source_name:path}")
 def delete_document_source(request: Request, source_name: str):
     pipeline = request.app.state.pipeline

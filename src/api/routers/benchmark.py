@@ -4,7 +4,18 @@ import os
 from fastapi import APIRouter, BackgroundTasks, Form, HTTPException, Query
 from fastapi.responses import Response
 
-from src.services.benchmark_service import LABELED_DATA_FILE, RESULTS_FILE, STATUS_FILE, get_status, run_benchmark, download_halueval_subset, _generate_source_benchmark_samples, _load_source_text
+from src.services.benchmark_service import (
+    LABELED_DATA_FILE,
+    RESULTS_FILE,
+    STATUS_FILE,
+    delete_scoped_report,
+    download_halueval_subset,
+    get_status,
+    load_scoped_report,
+    run_benchmark,
+    _generate_source_benchmark_samples,
+    _load_source_text,
+)
 from src.services.supabase_store import supabase_report_store
 
 router = APIRouter(prefix="/api", tags=["benchmark"])
@@ -66,9 +77,20 @@ def get_benchmark_status():
 
 
 @router.get("/benchmark/results")
-def get_benchmark_results():
+def get_benchmark_results(source_filter: str = Query(None)):
+    selected_source = (source_filter or "").strip() or None
+
+    scoped = load_scoped_report(selected_source)
+    if scoped:
+        return {
+            "available": True,
+            "summary": scoped.get("summary", {}),
+            "dataset": scoped.get("dataset", []),
+            "storage": "local+supabase" if supabase_report_store.configured else "local",
+        }
+
     if not os.path.exists(RESULTS_FILE) or not os.path.exists(LABELED_DATA_FILE):
-        cloud_report = supabase_report_store.latest()
+        cloud_report = supabase_report_store.latest(selected_source)
         if cloud_report:
             return {
                 "available": True,
@@ -83,6 +105,15 @@ def get_benchmark_results():
             summary = json.load(f)
         with open(LABELED_DATA_FILE, "r", encoding="utf-8") as f:
             dataset = json.load(f)
+        if selected_source and summary.get("source_filter") != selected_source:
+            cloud_report = supabase_report_store.latest(selected_source)
+            if cloud_report:
+                return {
+                    "available": True,
+                    "summary": cloud_report.get("summary", {}),
+                    "dataset": cloud_report.get("dataset", []),
+                    "storage": "supabase",
+                }
         return {"available": True, "summary": summary, "dataset": dataset, "storage": "local+supabase" if supabase_report_store.configured else "local"}
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"Error reading benchmark results: {error}")
@@ -90,6 +121,22 @@ def get_benchmark_results():
 
 @router.get("/benchmark/report")
 def download_benchmark_report(source_filter: str = Query(None)):
+    selected_source = (source_filter or "").strip() or None
+    scoped = load_scoped_report(selected_source)
+    if scoped:
+        summary = scoped.get("summary", {})
+        dataset = scoped.get("dataset", [])
+        report = {
+            "summary": summary,
+            "dataset": dataset,
+            "selected_source": selected_source,
+        }
+        filename_scope = selected_source or summary.get("benchmark_scope") or "benchmark"
+        filename = f"{filename_scope}_benchmark_report.json".replace(os.sep, "_")
+        payload = json.dumps(report, indent=2, ensure_ascii=False)
+        headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+        return Response(content=payload, media_type="application/json", headers=headers)
+
     if not os.path.exists(RESULTS_FILE) or not os.path.exists(LABELED_DATA_FILE):
         raise HTTPException(status_code=404, detail="No benchmark report found. Please run the benchmark first.")
 
@@ -99,7 +146,6 @@ def download_benchmark_report(source_filter: str = Query(None)):
         with open(LABELED_DATA_FILE, "r", encoding="utf-8") as f:
             dataset = json.load(f)
 
-        selected_source = (source_filter or "").strip() or None
         if selected_source and summary.get("source_filter") and summary.get("source_filter") != selected_source:
             raise HTTPException(
                 status_code=409,
@@ -127,31 +173,43 @@ def download_benchmark_report(source_filter: str = Query(None)):
 
 @router.delete("/benchmark/report")
 def delete_benchmark_report(source_filter: str = Query(None)):
+    selected_source = (source_filter or "").strip() or None
+    deleted_scoped = delete_scoped_report(selected_source)
+
     if not os.path.exists(RESULTS_FILE) or not os.path.exists(LABELED_DATA_FILE):
-        if supabase_report_store.delete_latest((source_filter or "").strip() or None):
-            return {"status": "deleted", "message": "Benchmark report deleted from Supabase."}
+        deleted_cloud = supabase_report_store.delete_latest(selected_source)
+        if deleted_scoped or deleted_cloud:
+            return {
+                "status": "deleted",
+                "message": f"Benchmark report deleted for {selected_source or 'current scope'}.",
+            }
         raise HTTPException(status_code=404, detail="No benchmark report found. Please run the benchmark first.")
 
     try:
         with open(RESULTS_FILE, "r", encoding="utf-8") as f:
             summary = json.load(f)
 
-        selected_source = (source_filter or "").strip() or None
         saved_source = summary.get("source_filter")
+        matches_global = (
+            (selected_source and saved_source == selected_source and summary.get("mode") == "source_scoped")
+            or (not selected_source and summary.get("mode") != "source_scoped")
+        )
 
-        if selected_source and saved_source and saved_source != selected_source:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Saved benchmark report belongs to '{saved_source}', not '{selected_source}'.",
-            )
-        if selected_source and summary.get("mode") != "source_scoped":
-            raise HTTPException(status_code=409, detail="Saved benchmark report is not source-scoped.")
-        if selected_source and not saved_source:
-            raise HTTPException(status_code=409, detail="Saved benchmark report does not belong to a specific source.")
+        if not deleted_scoped and not matches_global:
+            if selected_source and saved_source and saved_source != selected_source:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Saved benchmark report belongs to '{saved_source}', not '{selected_source}'.",
+                )
+            if selected_source and summary.get("mode") != "source_scoped":
+                raise HTTPException(status_code=409, detail="Saved benchmark report is not source-scoped.")
+            if selected_source and not saved_source:
+                raise HTTPException(status_code=409, detail="Saved benchmark report does not belong to a specific source.")
 
-        for path in (RESULTS_FILE, LABELED_DATA_FILE, STATUS_FILE):
-            if os.path.exists(path):
-                os.remove(path)
+        if matches_global:
+            for path in (RESULTS_FILE, LABELED_DATA_FILE, STATUS_FILE):
+                if os.path.exists(path):
+                    os.remove(path)
 
         supabase_report_store.delete_latest(selected_source)
 

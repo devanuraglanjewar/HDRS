@@ -75,8 +75,9 @@ class ChromaVectorStore:
         except Exception:
             return 0
 
-    def get_all(self):
-        return self.collection.get()
+    def get_all(self, include_embeddings: bool = False):
+        include = ["documents", "metadatas", "embeddings"] if include_embeddings else ["documents", "metadatas"]
+        return self.collection.get(include=include)
 
     def clear(self):
         self.client.delete_collection(self.collection.name)
@@ -149,8 +150,11 @@ class NumpyVectorStore:
     def get_count(self):
         return len(self.documents)
 
-    def get_all(self):
-        return {"documents": self.documents, "metadatas": self.metadatas, "ids": self.ids}
+    def get_all(self, include_embeddings: bool = False):
+        data = {"documents": self.documents, "metadatas": self.metadatas, "ids": self.ids}
+        if include_embeddings:
+            data["embeddings"] = [e.tolist() if hasattr(e, "tolist") else list(e) for e in self.embeddings]
+        return data
 
     def clear(self):
         self.documents = []
@@ -243,16 +247,19 @@ class VectorStoreManager:
             return [m for m in all_matches if m["metadata"].get("source") == source_filter][:top_k]
         return self.store.query(query_embedding, top_k)
 
-    def get_all(self):
+    def get_all(self, include_embeddings: bool = False):
         if self.hybrid_mode and self.cloud_store and self.local_store:
-            cloud_data = self.cloud_store.get_all() or {}
-            local_data = self.local_store.get_all() or {}
-            return {
+            cloud_data = self.cloud_store.get_all(include_embeddings=include_embeddings) or {}
+            local_data = self.local_store.get_all(include_embeddings=include_embeddings) or {}
+            merged = {
                 "documents": (cloud_data.get("documents", []) or []) + (local_data.get("documents", []) or []),
                 "metadatas": (cloud_data.get("metadatas", []) or []) + (local_data.get("metadatas", []) or []),
                 "ids": (cloud_data.get("ids", []) or []) + (local_data.get("ids", []) or []),
             }
-        return self.store.get_all()
+            if include_embeddings:
+                merged["embeddings"] = (cloud_data.get("embeddings", []) or []) + (local_data.get("embeddings", []) or [])
+            return merged
+        return self.store.get_all(include_embeddings=include_embeddings)
 
     def get_count(self):
         if self.hybrid_mode and self.cloud_store and self.local_store:
